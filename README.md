@@ -1,12 +1,24 @@
 # task-server
 
-A task ledger with a browser UI, HTTP API, and MCP access.
-Tasks, product metadata, execution notes, and history are stored as Markdown files.
-An optional worker loop runs a fresh agent context for each task.
+A headless MCP server that stores tasks and ideas as plain Markdown files across six status folders.
+
+## Storage layout
+
+`APP_DATA_DIR` (default `data/tasks`) holds one folder per status.
+
+```text
+tasks/
+  ideas/     # Rough notes and ideas
+  draft/     # Draft tasks waiting for refinement
+  ready/     # Runnable tasks
+  wip/       # In-progress tasks
+  blocked/   # Blocked tasks
+  done/      # Completed or closed tasks
+```
+
+Each task is a single `<id>.md` file with minimal YAML frontmatter and a Markdown body. Completion notes and block reasons are appended to the same file. Hand-edited Markdown files are picked up automatically on the next request.
 
 ## Run with Docker
-
-Requires Docker. Start the published image with persistent storage:
 
 ```sh
 docker run --name task-server \
@@ -15,73 +27,51 @@ docker run --name task-server \
   ghcr.io/miyabi-sunny-side/task-server:latest
 ```
 
-Open `http://127.0.0.1:3000`. Data lives in the `task-server-data` volume.
-Keep that volume when replacing the container.
+Connect your MCP client to `http://127.0.0.1:3000/mcp` (Streamable HTTP). `GET /healthz` returns `ok`.
 
-The Docker example publishes only on localhost. Native runs listen on all IPv4 interfaces.
-HTTP and MCP have no built-in authentication. Control access at your network or proxy.
-See [configuration and backups](docs/operations.md) before sharing or upgrading a ledger.
+The server has no built-in authentication. Publish it only on a trusted LAN or tailnet.
 
-## Add an execution target
+## Configuration
 
-Execution targets name the queues where work should run; they do not launch a worker.
-Choose your own names from lowercase letters, digits, `-` and `_`.
-A name starts with a letter or digit.
-Add one before creating tasks:
+| Variable | Default | Description |
+| --- | --- | --- |
+| `APP_DATA_DIR` | `data/tasks` | Task root directory. Created automatically if missing. |
+| `PORT` | `3000` | TCP port (`1` to `65535`). Listens on `0.0.0.0:${PORT}`. |
+| `LOG_LEVEL` | `info` | One of `off`, `error`, `warn`, `info`, `debug`, `trace`. |
 
-```sh
-curl --fail-with-body http://127.0.0.1:3000/api/execution-targets \
-  -H 'Content-Type: application/json' -d '{"label":"local"}'
-```
+## MCP tools
 
-Labels are stored in the ledger and take effect immediately.
-Delete one with `DELETE /api/execution-targets/{label}`; MCP has matching tools.
-A default target can be seeded from a file on first start; see [execution targets](docs/operations.md#execution-targets).
-
-## Create your first task
-
-Use the browser's task creation form, or run:
-
-```sh
-curl --fail-with-body http://127.0.0.1:3000/api/tasks \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"first-task","title":"Review project documentation","body":"Describe the desired result and completion criteria.","execution_target":"local"}'
-```
-
-The response is the new task in `draft`; it also appears in the browser.
-Use a new ID for another task. You can edit the title and body before making it ready.
-
-First, [register a product](docs/api.md#explicit-product-metadata) to queue development work.
-Supply its repository and release policy, then assign it to the task.
-Set the task to `ready` when its scope is settled.
-A [worker](docs/workers.md) must claim it to start execution; the server does not launch agents.
-Failed or interrupted work remains `blocked`. Its history is available for resumption.
+| Tool | Purpose |
+| --- | --- |
+| `task_list` | List task summaries without bodies plus per-folder counts. Supports `status`, `project`, `tag`, and `ready_only` (ready tasks whose `depends_on` are all in `done`). |
+| `task_get` | Read one task (`id`) or up to 20 tasks (`ids`) in one call. |
+| `task_search` | Full-text search across all folders (AND terms or `regex: true`) with line-numbered snippets. |
+| `task_create` | Create a Markdown task or idea in any folder (`draft` by default). |
+| `task_update` | Update metadata, replace body, and/or move folder. |
+| `task_append` | Append Markdown to the end of a file without resending the body, optionally moving its folder atomically. |
+| `task_move` | Move one or more tasks to another folder with optional `expected_status` guard and `note`. |
+| `task_delete` | Permanently delete a task file by `id`. |
 
 ## Run from source
 
-Requires Git, Rust 1.96+, and Node.js 24 with npm.
+Building from source requires Rust 1.96+.
 
 ```sh
 git clone https://github.com/miyabi-sunny-side/task-server.git
 cd task-server
-npm --prefix client ci
-npm --prefix client run build
-APP_DATA_DIR=data/ledger cargo run --locked
+APP_DATA_DIR=data/tasks cargo run --locked
 ```
 
-The ledger directory is created automatically. Keep it between runs.
-The Rust binary embeds the frontend; rebuild both after frontend changes.
-For a standalone binary, run `cargo build --locked --release` after the frontend build.
-Copy `target/release/task-server`; no separate UI directory is needed at runtime.
+## Migrating from the legacy ledger layout
 
-## Reference
+Convert an existing `ledger/` directory (`tasks/`, `idea/`, `runs/`) into a new empty directory without modifying the source.
 
-- [Operations](docs/operations.md): configuration, execution targets, storage, migration, and backups.
-- [HTTP and MCP](docs/api.md): execution targets, products, tasks, ideas, notes, pagination.
-- [Worker execution](docs/workers.md): claims, leases, checkpoints, completion reports, and resumption.
-- [Development and releases](docs/development.md): build checks, browser verification, and container publishing.
+```sh
+task-server migrate-legacy /path/to/ledger /path/to/tasks
+```
 
-MCP is served at `http://127.0.0.1:3000/mcp`.
-The same ledger backs the browser, HTTP API, and MCP tools.
+## Backups
+
+All task data resides in plain files under `APP_DATA_DIR`. Back up the directory with standard tools (for example, `tar` or `rclone` to R2/S3), excluding `.lock` and `.*.tmp`.
 
 Licensed under [MIT](LICENSE).

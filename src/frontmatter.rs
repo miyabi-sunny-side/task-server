@@ -5,27 +5,30 @@ use crate::error::Error;
 #[derive(Debug, Clone)]
 pub struct Document {
     pub frontmatter: Mapping,
-    pub body: Vec<u8>,
+    pub body: String,
 }
 
-/// Split YAML frontmatter from the markdown body. Body bytes after the closing
-/// fence are kept verbatim.
-pub fn split_document(bytes: &[u8]) -> Result<Document, Error> {
-    let after_open = if bytes.starts_with(b"---\r\n") {
-        &bytes[5..]
-    } else if bytes.starts_with(b"---\n") {
-        &bytes[4..]
-    } else {
-        return Err(Error::Frontmatter("missing opening --- fence".into()));
+/// Split optional YAML frontmatter from a Markdown body.
+/// Plain Markdown without an opening `---` fence is accepted with empty frontmatter.
+pub fn split_document(text: &str) -> Result<Document, Error> {
+    let Some(after_open) = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))
+    else {
+        return Ok(Document {
+            frontmatter: Mapping::new(),
+            body: text.to_owned(),
+        });
     };
 
     if let Some(body) = body_after_closing_fence(after_open) {
-        return document_from_yaml(b"", body);
+        return document_from_yaml("", body);
     }
 
+    let bytes = after_open.as_bytes();
     let mut index = 0;
-    while index < after_open.len() {
-        if after_open[index] == b'\n' {
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
             let rest = &after_open[index + 1..];
             if let Some(body) = body_after_closing_fence(rest) {
                 return document_from_yaml(&after_open[..=index], body);
@@ -33,27 +36,27 @@ pub fn split_document(bytes: &[u8]) -> Result<Document, Error> {
         }
         index += 1;
     }
+
     Err(Error::Frontmatter("missing closing --- fence".into()))
 }
 
-fn body_after_closing_fence(at_line_start: &[u8]) -> Option<&[u8]> {
-    if at_line_start.starts_with(b"---\r\n") {
-        Some(&at_line_start[5..])
-    } else if at_line_start.starts_with(b"---\n") {
-        Some(&at_line_start[4..])
-    } else if at_line_start == b"---" {
-        Some(&[])
+fn body_after_closing_fence(at_line_start: &str) -> Option<&str> {
+    if let Some(body) = at_line_start.strip_prefix("---\r\n") {
+        Some(body)
+    } else if let Some(body) = at_line_start.strip_prefix("---\n") {
+        Some(body)
+    } else if at_line_start == "---" {
+        Some("")
     } else {
         None
     }
 }
 
-fn document_from_yaml(yaml: &[u8], body: &[u8]) -> Result<Document, Error> {
-    let yaml_text = std::str::from_utf8(yaml).map_err(|err| Error::Frontmatter(err.to_string()))?;
-    let value: Value = if yaml_text.trim().is_empty() {
+fn document_from_yaml(yaml: &str, body: &str) -> Result<Document, Error> {
+    let value: Value = if yaml.trim().is_empty() {
         Value::Mapping(Mapping::new())
     } else {
-        serde_norway::from_str(yaml_text)?
+        serde_norway::from_str(yaml)?
     };
     let frontmatter = match value {
         Value::Mapping(map) => map,
@@ -62,51 +65,73 @@ fn document_from_yaml(yaml: &[u8], body: &[u8]) -> Result<Document, Error> {
     };
     Ok(Document {
         frontmatter,
-        body: body.to_vec(),
+        body: body.to_owned(),
     })
 }
 
-/// Join as `---\n` + serialized YAML + `---\n` + original body bytes.
-pub fn join_document(doc: &Document) -> Result<Vec<u8>, Error> {
-    let yaml = serialize_mapping(&doc.frontmatter)?;
-    let mut out = Vec::from(b"---\n");
-    out.extend_from_slice(yaml.as_bytes());
-    out.extend_from_slice(b"---\n");
-    out.extend_from_slice(&doc.body);
-    Ok(out)
-}
-
-/// Serialize a mapping as YAML with no document marker and a trailing newline.
-pub fn serialize_mapping(map: &Mapping) -> Result<String, Error> {
-    let mut yaml = serde_norway::to_string(&Value::Mapping(map.clone()))?;
+/// Join as `---\n` + serialized YAML + `---\n` + body.
+pub fn join_document(doc: &Document) -> Result<String, Error> {
+    if doc.frontmatter.is_empty() {
+        return Ok(doc.body.clone());
+    }
+    let mut yaml = serde_norway::to_string(&Value::Mapping(doc.frontmatter.clone()))?;
     if let Some(rest) = yaml.strip_prefix("---\n") {
         yaml = rest.to_owned();
     }
     if !yaml.ends_with('\n') {
         yaml.push('\n');
     }
-    Ok(yaml)
+    let mut out = String::with_capacity(yaml.len() + doc.body.len() + 8);
+    out.push_str("---\n");
+    out.push_str(&yaml);
+    out.push_str("---\n");
+    out.push_str(&doc.body);
+    Ok(out)
 }
 
-#[must_use]
-pub fn get_str(map: &Mapping, key: &str) -> Option<String> {
-    let value = map.get(Value::String(key.to_owned()))?;
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
+#[cfg(test)]
+mod tests {
+    use super::{Document, join_document, split_document};
+    use serde_norway::{Mapping, Value};
+
+    #[test]
+    fn parses_plain_markdown_without_frontmatter() {
+        let doc = split_document("# Hello\nbody\n").unwrap();
+        assert!(
+            doc.frontmatter.is_empty(),
+            "plain markdown has no frontmatter"
+        );
+        assert_eq!(doc.body, "# Hello\nbody\n", "body stays intact");
     }
-}
 
-pub fn set_str(map: &mut Mapping, key: &str, value: &str) {
-    map.insert(
-        Value::String(key.to_owned()),
-        Value::String(value.to_owned()),
-    );
-}
+    #[test]
+    fn round_trips_frontmatter_and_body() {
+        let mut map = Mapping::new();
+        map.insert(
+            Value::String("title".into()),
+            Value::String("Example".into()),
+        );
+        let joined = join_document(&Document {
+            frontmatter: map,
+            body: "line 1\nline 2\n".into(),
+        })
+        .unwrap();
+        let parsed = split_document(&joined).unwrap();
+        assert_eq!(
+            parsed.frontmatter.get(Value::String("title".into())),
+            Some(&Value::String("Example".into())),
+            "title survives round trip"
+        );
+        assert_eq!(parsed.body, "line 1\nline 2\n", "body survives round trip");
+    }
 
-#[must_use]
-pub fn get_value<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
-    map.get(Value::String(key.to_owned()))
+    #[test]
+    fn rejects_unclosed_frontmatter_fence() {
+        let err = split_document("---\ntitle: broken\nbody").unwrap_err();
+        assert_eq!(
+            err.code(),
+            "frontmatter",
+            "unclosed fence is a frontmatter error"
+        );
+    }
 }
